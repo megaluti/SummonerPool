@@ -13,6 +13,7 @@ const admin = createClient(url, serviceKey, { auth: { persistSession: false } })
 const createdUsers = [];
 let poolId;
 const clients = [];
+const testCardIds = [];
 
 async function createTestUser(label) {
   const email = `riftbound-test-${randomUUID()}@example.com`;
@@ -140,7 +141,88 @@ async function run() {
   assert.equal(independent.owner_id, member.id);
   assert.equal(independent.holder_id, member.id);
 
-  console.log("Integration checks passed: persistence, RLS, allocation races, ownership/possession independence, confirmed loan return.");
+  await checkPasswordRecovery(member);
+  await checkCatalogDecksAndWants({ owner, member, outsider });
+
+  console.log("Integration checks passed: persistence, RLS, allocation races, ownership/possession independence, confirmed loan return, password recovery tokens, bulk import, deck validation/sharing and want list access.");
+}
+
+function anonClient() {
+  const client = createClient(url, anonKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  clients.push(client);
+  return client;
+}
+
+// Supabase Auth issues and checks the recovery token; this verifies the
+// guarantees the reset page relies on against a real project.
+async function checkPasswordRecovery(user) {
+  const unknown = await anonClient().auth.resetPasswordForEmail(`nobody-${randomUUID()}@example.com`);
+  assert.equal(unknown.error, null, "Requesting a reset for an unknown email must look like success.");
+
+  const link = checked(await admin.auth.admin.generateLink({ type: "recovery", email: user.email }), "Generate recovery link");
+  const token = link.properties.hashed_token;
+  const resetClient = anonClient();
+  checked(await resetClient.auth.verifyOtp({ token_hash: token, type: "recovery" }), "Verify recovery token");
+  const newPassword = `N-${randomUUID()}aA1!`;
+  checked(await resetClient.auth.updateUser({ password: newPassword }), "Update password with recovery session");
+  const reused = await anonClient().auth.verifyOtp({ token_hash: token, type: "recovery" });
+  assert.ok(reused.error, "A recovery token must work only once.");
+  const bogus = await anonClient().auth.verifyOtp({ token_hash: "0".repeat(56), type: "recovery" });
+  assert.ok(bogus.error, "An unknown recovery token must be rejected.");
+  const signIn = await anonClient().auth.signInWithPassword({ email: user.email, password: newPassword });
+  assert.equal(signIn.error, null, "The new password must work.");
+  user.password = newPassword;
+}
+
+async function checkCatalogDecksAndWants({ owner, member, outsider }) {
+  const prefix = `itest-${randomUUID().slice(0, 8)}`;
+  const card = (n, name, type, extra = {}) => ({ id: `${prefix}-${n}`, code: `ZZT-${String(900 + n).padStart(3, "0")}`, name: `${name} ${prefix}`, set_id: "ZZT", type, ...extra });
+  const cards = [
+    card(1, "Legend", "Legend", { domains: ["Mind", "Body"] }),
+    card(2, "Champion", "Unit", { supertype: "Champion", domains: ["Mind"], energy: 4, might: 4, power: 1 }),
+    card(3, "Spell", "Spell", { domains: ["Body"], energy: 2, power: 1 }),
+    card(4, "Battlefield", "Battlefield"),
+    card(5, "Mind Rune", "Rune", { domains: ["Mind"] }),
+  ];
+  checked(await admin.from("cards").upsert(cards), "Seed test cards");
+  testCardIds.push(...cards.map((c) => c.id));
+  const anonWrite = await anonClient().from("cards").insert(card(9, "Nope", "Spell"));
+  assert.ok(anonWrite.error, "Browsers must not write the card catalog.");
+
+  const added = checked(await owner.client.rpc("bulk_add_card_copies", { p_pool_id: poolId, p_entries: [{ card_id: cards[2].id, quantity: 2 }, { card_id: cards[2].id, quantity: 1 }], p_mode: "add" }), "Bulk add copies");
+  assert.deepEqual(added, { added: 3, removed: 0 });
+  const replaced = checked(await owner.client.rpc("bulk_add_card_copies", { p_pool_id: poolId, p_entries: [{ card_id: cards[2].id, quantity: 1 }], p_mode: "replace" }), "Bulk replace copies");
+  assert.deepEqual(replaced, { added: 0, removed: 2 });
+  const unknown = await owner.client.rpc("bulk_add_card_copies", { p_pool_id: poolId, p_entries: [{ card_id: "missing", quantity: 1 }], p_mode: "add" });
+  assert.ok(unknown.error, "Unknown cards are rejected by the server.");
+
+  const deckId = checked(await member.client.rpc("create_deck", { p_pool_id: poolId, p_name: "Validation deck" }), "Create deck");
+  const validation = checked(await member.client.rpc("save_deck_list", { p_deck_id: deckId, p_entries: [
+    { card_id: cards[0].id, section: "legend", quantity: 1 }, { card_id: cards[1].id, section: "champion", quantity: 1 },
+    { card_id: cards[2].id, section: "main", quantity: 3 }, { card_id: cards[3].id, section: "main", quantity: 1 },
+    { card_id: cards[4].id, section: "rune", quantity: 12 }, { card_id: cards[2].id, section: "maybe", quantity: 5 },
+  ] }), "Save draft deck");
+  assert.equal(validation.valid, false);
+  assert.deepEqual(validation.issues.map((issue) => issue.code), ["wrong_type", "section_count", "section_count", "rune_domains"]);
+  const stored = checked(await member.client.from("decks").select("is_valid,share_token").eq("id", deckId).single(), "Read deck status");
+  assert.equal(stored.is_valid, false, "Drafts are stored as invalid.");
+
+  const token = checked(await member.client.rpc("set_deck_sharing", { p_deck_id: deckId, p_enabled: true }), "Share deck");
+  const shared = checked(await anonClient().rpc("get_shared_deck", { p_token: token }), "Read shared deck anonymously");
+  assert.equal(shared.name, "Validation deck");
+  checked(await member.client.rpc("set_deck_sharing", { p_deck_id: deckId, p_enabled: false }), "Unshare deck");
+  assert.equal(checked(await anonClient().rpc("get_shared_deck", { p_token: token }), "Read unshared deck"), null);
+  const outsiderSave = await outsider.client.rpc("save_deck_list", { p_deck_id: deckId, p_entries: [] });
+  assert.ok(outsiderSave.error, "Non-members cannot edit decks.");
+
+  checked(await owner.client.from("want_list_items").insert({ pool_id: poolId, card_id: cards[1].id, quantity: 2, note: "integration" }), "Add want");
+  checked(await member.client.rpc("bulk_upsert_want_items", { p_pool_id: poolId, p_entries: [{ card_id: cards[2].id, quantity: 2 }], p_mode: "add" }), "Bulk add wants");
+  const memberView = checked(await member.client.from("want_list_items").select("user_id").eq("pool_id", poolId), "Member reads want list");
+  assert.equal(memberView.length, 2, "Members see every want in the pool.");
+  const foreignUpdate = checked(await member.client.from("want_list_items").update({ quantity: 9 }).eq("user_id", owner.id).select("id"), "Try to edit another member's want");
+  assert.equal(foreignUpdate.length, 0, "Members cannot edit other members' wants.");
+  const outsiderView = checked(await outsider.client.from("want_list_items").select("id").eq("pool_id", poolId), "Outsider reads want list");
+  assert.equal(outsiderView.length, 0, "Non-members cannot read the want list.");
 }
 
 try {
@@ -149,6 +231,10 @@ try {
   if (poolId) {
     const { error } = await admin.from("pools").delete().eq("id", poolId);
     if (error) console.error("Test pool cleanup failed:", error.message);
+  }
+  if (testCardIds.length) {
+    const { error } = await admin.from("cards").delete().in("id", testCardIds);
+    if (error) console.error("Test card cleanup failed:", error.message);
   }
   for (const id of createdUsers) {
     const { error } = await admin.auth.admin.deleteUser(id);

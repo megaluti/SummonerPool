@@ -1,0 +1,57 @@
+# Supabase CLI configuration for local development (`supabase start`) and for
+# `supabase config push` to a hosted project. Values written as env(NAME) are
+# read from the environment; never commit real secrets here.
+project_id = "riftbound-shared-pool"
+
+[api]
+max_rows = 1000
+
+[auth]
+# Base URL used in auth emails ({{ .SiteURL }}); for GitHub Pages include the
+# repository subpath, e.g. https://OWNER.github.io/REPOSITORY
+site_url = "http://localhost:5173"
+additional_redirect_urls = ["http://localhost:5173/", "http://127.0.0.1:5173/"]
+# Same policy as the client (src/lib/passwordPolicy.ts).
+minimum_password_length = 8
+enable_signup = true
+
+[auth.rate_limit]
+# Emails (sign-up confirmations and password resets) per hour, project-wide.
+email_sent = 4
+# OTP / recovery-token verifications per 5 minutes per IP address.
+token_verifications = 30
+# Sign-in / sign-up requests per 5 minutes per IP address.
+sign_in_sign_ups = 30
+
+[auth.email]
+enable_signup = true
+enable_confirmations = true
+# Recovery links (and other email OTPs) expire after this many seconds.
+otp_expiry = 3600
+# Minimum interval between emails to the same address.
+max_frequency = "60s"
+
+[auth.email.template.recovery]
+subject = "Reset your Riftbound Pool password"
+content_path = "./supabase/templates/recovery.html"
+
+# Outgoing email. Locally, without this block, Supabase captures every email in
+# its Inbucket/Mailpit web UI (http://localhost:54324) instead of sending it.
+# Uncomment and set the env vars to send through your own SMTP provider:
+# [auth.email.smtp]
+# enabled = true
+# host = "env(SMTP_HOST)"
+# port = 587
+# user = "env(SMTP_USER)"
+# pass = "env(SMTP_PASS)"
+# admin_email = "env(SMTP_SENDER_EMAIL)"
+# sender_name = "Riftbound Pool"
+
+[auth.external.google]
+enabled = true
+client_id = "env(GOOGLE_CLIENT_ID)"
+secret = "env(GOOGLE_CLIENT_SECRET)"
+# Google redirects here; Supabase then redirects to the app. Locally:
+# http://127.0.0.1:54321/auth/v1/callback ; hosted: https://PROJECT.supabase.co/auth/v1/callback
+redirect_uri = "env(GOOGLE_CALLBACK_URL)"
+skip_nonce_check = false
